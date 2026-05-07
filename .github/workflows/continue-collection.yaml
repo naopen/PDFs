@@ -10,7 +10,7 @@ on:
       end_id:
         description: "スキャン終了ID"
         required: true
-        default: "149999"
+        default: "199999"
       repo_size_limit_mb:
         description: "サブモジュールリポのサイズ上限(MB)"
         required: true
