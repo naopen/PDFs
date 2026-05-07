@@ -1,0 +1,204 @@
+name: Continue PDF Collection (Submodule Split)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_id:
+        description: "スキャン開始ID"
+        required: true
+        default: "134059"
+      end_id:
+        description: "スキャン終了ID"
+        required: true
+        default: "149999"
+      repo_size_limit_mb:
+        description: "サブモジュールリポのサイズ上限(MB)"
+        required: true
+        default: "900"
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PAT }}
+      OWNER: ${{ github.repository_owner }}
+
+    steps:
+      - name: Validate PAT
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::PAT secret is not set. Please add a Personal Access Token with 'repo' scope."
+            exit 1
+          fi
+          gh auth status
+
+      - name: Checkout main repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT }}
+          fetch-depth: 1
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Collect PDFs into submodule repos
+        run: |
+          START=${{ inputs.start_id }}
+          END=${{ inputs.end_id }}
+          SIZE_LIMIT_MB=${{ inputs.repo_size_limit_mb }}
+          SIZE_LIMIT_BYTES=$((SIZE_LIMIT_MB * 1024 * 1024))
+
+          MAIN_REPO="${OWNER}/PDFs"
+          BATCH_START=$START
+          CURRENT_SIZE=0
+          BATCH_COUNT=0
+          BATCH_DIR=""
+          BATCH_REPO=""
+
+          start_new_batch() {
+            BATCH_START=$1
+            BATCH_UPPER=$((BATCH_START + 9999))
+            # 10000単位の範囲名
+            RANGE_LOW=$(( (BATCH_START / 10000) * 10000 ))
+            RANGE_HIGH=$((RANGE_LOW + 9999))
+            BATCH_REPO_NAME="PDFs-${RANGE_LOW}-${RANGE_HIGH}"
+            # バッチ番号が重複する場合に備えてサフィックス
+            if [ $BATCH_COUNT -gt 0 ]; then
+              BATCH_REPO_NAME="PDFs-${RANGE_LOW}-${RANGE_HIGH}-part${BATCH_COUNT}"
+            fi
+            BATCH_REPO="${OWNER}/${BATCH_REPO_NAME}"
+            BATCH_DIR="/tmp/${BATCH_REPO_NAME}"
+
+            echo "=== Creating new submodule repo: ${BATCH_REPO} ==="
+
+            # リポジトリが既に存在するか確認
+            if gh repo view "$BATCH_REPO" > /dev/null 2>&1; then
+              echo "Repo ${BATCH_REPO} already exists, cloning..."
+              git clone "https://x-access-token:${GH_TOKEN}@github.com/${BATCH_REPO}.git" "$BATCH_DIR"
+            else
+              echo "Creating repo ${BATCH_REPO}..."
+              gh repo create "$BATCH_REPO" --public --description "42 school PDF subjects (IDs ${RANGE_LOW}-${RANGE_HIGH})" -y
+              sleep 2
+              mkdir -p "$BATCH_DIR"
+              cd "$BATCH_DIR"
+              git init
+              git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${BATCH_REPO}.git"
+              echo "# ${BATCH_REPO_NAME}" > README.md
+              echo "42 school PDF subjects (IDs ${RANGE_LOW}-${RANGE_HIGH})" >> README.md
+              git add README.md
+              git commit -m "Initial commit"
+              git branch -M main
+              git push -u origin main
+            fi
+
+            cd "$BATCH_DIR"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            mkdir -p PDFs
+            CURRENT_SIZE=0
+            BATCH_COUNT=$((BATCH_COUNT + 1))
+          }
+
+          flush_batch() {
+            cd "$BATCH_DIR"
+            # ステージされた変更がある場合のみcommit
+            if ! git diff --cached --quiet 2>/dev/null; then
+              git commit -m "Add PDFs"
+              git push origin main || {
+                echo "::warning::Push failed for ${BATCH_REPO}, likely size limit reached"
+                return 1
+              }
+            fi
+            return 0
+          }
+
+          add_submodule_to_main() {
+            local repo_name=$1
+            cd "$GITHUB_WORKSPACE"
+
+            # 既にサブモジュールとして登録されていないか確認
+            if grep -q "$repo_name" .gitmodules 2>/dev/null; then
+              echo "Submodule ${repo_name} already registered, skipping"
+              return
+            fi
+
+            echo "Adding submodule ${OWNER}/${repo_name} to main repo..."
+            git submodule add "https://github.com/${OWNER}/${repo_name}.git" "submodules/${repo_name}"
+            git add .gitmodules "submodules/${repo_name}"
+            git commit -m "Add submodule: ${repo_name}"
+            git push origin main || echo "::warning::Failed to push submodule reference"
+          }
+
+          # --- メインループ ---
+          PENDING_COUNT=0
+          COMMIT_INTERVAL=50  # 50ファイルごとにcommit
+
+          for i in $(seq $START $END); do
+            # 新バッチが必要か判定
+            if [ -z "$BATCH_DIR" ] || [ ! -d "$BATCH_DIR" ]; then
+              start_new_batch $i
+            fi
+
+            # PDFをダウンロード
+            PDF_PATH="${BATCH_DIR}/PDFs/${i}.pdf"
+            curl -k -sf "https://cdn.intra.42.fr/pdf/pdf/${i}/en.subject.pdf" -o "$PDF_PATH" 2>/dev/null
+
+            # 404の場合はスキップ
+            if [ ! -f "$PDF_PATH" ]; then
+              continue
+            fi
+
+            # HTMLエラーページの場合は削除
+            if grep -q "<head><title>404 Not Found</title></head>" "$PDF_PATH" 2>/dev/null; then
+              rm -f "$PDF_PATH"
+              continue
+            fi
+
+            FILE_SIZE=$(stat -c%s "$PDF_PATH" 2>/dev/null || stat -f%z "$PDF_PATH" 2>/dev/null)
+            CURRENT_SIZE=$((CURRENT_SIZE + FILE_SIZE))
+            PENDING_COUNT=$((PENDING_COUNT + 1))
+
+            cd "$BATCH_DIR"
+            git add "PDFs/${i}.pdf"
+
+            echo "Downloaded: ${i}.pdf (${FILE_SIZE} bytes, batch total: $((CURRENT_SIZE / 1024 / 1024))MB)"
+
+            # 定期的にcommit & push
+            if [ $PENDING_COUNT -ge $COMMIT_INTERVAL ]; then
+              if ! flush_batch; then
+                # push失敗 = サイズ上限到達
+                BATCH_REPO_NAME=$(basename "$BATCH_DIR")
+                add_submodule_to_main "$BATCH_REPO_NAME"
+                start_new_batch $i
+                # 失敗したファイルを再ダウンロード
+                curl -k -sf "https://cdn.intra.42.fr/pdf/pdf/${i}/en.subject.pdf" -o "${BATCH_DIR}/PDFs/${i}.pdf" 2>/dev/null
+                cd "$BATCH_DIR" && git add "PDFs/${i}.pdf"
+              fi
+              PENDING_COUNT=0
+            fi
+
+            # サイズ上限チェック
+            if [ $CURRENT_SIZE -ge $SIZE_LIMIT_BYTES ]; then
+              echo "=== Size limit reached ($((CURRENT_SIZE / 1024 / 1024))MB >= ${SIZE_LIMIT_MB}MB) ==="
+              flush_batch
+              BATCH_REPO_NAME=$(basename "$BATCH_DIR")
+              add_submodule_to_main "$BATCH_REPO_NAME"
+              BATCH_DIR=""
+            fi
+
+            sleep 1
+          done
+
+          # 残りをflush
+          if [ -n "$BATCH_DIR" ] && [ -d "$BATCH_DIR" ]; then
+            flush_batch
+            BATCH_REPO_NAME=$(basename "$BATCH_DIR")
+            add_submodule_to_main "$BATCH_REPO_NAME"
+          fi
+
+          echo ""
+          echo "=== Collection Complete ==="
+          echo "Scanned IDs: ${START} - ${END}"
+          echo "Submodule repos created: ${BATCH_COUNT}"
